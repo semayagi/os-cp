@@ -1,0 +1,7 @@
+include:
+  - project: 'svace_test/ci-template'
+    ref: main
+    file: '/svace.yml'
+
+variables:
+  SVACE_PROJECT_TYPE: 'cmake'
