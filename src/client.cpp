@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
+#include <exception>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -150,129 +151,20 @@ bool handleUserLine(void *dealer, const std::string &line)
 
 int main(int argc, char *argv[])
 {
-    std::cout << std::unitbuf;
-    const std::string endpoint = (argc >= 2) ? argv[1] : kDefaultClientConnect;
-
-    std::signal(SIGINT, handleSignal);
-    std::signal(SIGTERM, handleSignal);
-
-    std::string inputBuffer;
-    std::string nickname = "Player";
-    std::cout << "Введите ваш никнейм (без пробелов): " << std::flush;
-    while (!gStop)
+    try
     {
-        char buf[256];
-        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
-        if (n == -1)
+        std::cout << std::unitbuf;
+        const std::string endpoint = (argc >= 2) ? argv[1] : kDefaultClientConnect;
+
+        std::signal(SIGINT, handleSignal);
+        std::signal(SIGTERM, handleSignal);
+
+        std::string inputBuffer;
+        std::string nickname = "Player";
+        std::cout << "Введите ваш никнейм (без пробелов): " << std::flush;
+        while (!gStop)
         {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        if (n == 0)
-            break;
-        inputBuffer.append(buf, static_cast<size_t>(n));
-        size_t pos = inputBuffer.find('\n');
-        if (pos != std::string::npos)
-        {
-            std::string firstLine = inputBuffer.substr(0, pos);
-            inputBuffer.erase(0, pos + 1);
-            std::istringstream iss(firstLine);
-            if (!(iss >> nickname))
-                nickname = "Player";
-            break;
-        }
-    }
-
-    void *context = zmq_ctx_new();
-    if (context == nullptr)
-    {
-        std::fprintf(stderr, "zmq_ctx_new: %s\n", zmq_strerror(zmq_errno()));
-        return 1;
-    }
-
-    void *dealer = zmq_socket(context, ZMQ_DEALER);
-    if (dealer == nullptr)
-    {
-        std::fprintf(stderr, "zmq_socket: %s\n", zmq_strerror(zmq_errno()));
-        zmq_ctx_term(context);
-        return 1;
-    }
-
-    int linger = 0;
-    if (zmq_setsockopt(dealer, ZMQ_LINGER, &linger, sizeof(linger)) != 0)
-    {
-        std::fprintf(stderr, "zmq_setsockopt(ZMQ_LINGER): %s\n", zmq_strerror(zmq_errno()));
-        zmq_close(dealer);
-        zmq_ctx_term(context);
-        return 1;
-    }
-
-    if (zmq_connect(dealer, endpoint.c_str()) != 0)
-    {
-        std::fprintf(stderr, "zmq_connect(%s): %s\n", endpoint.c_str(), zmq_strerror(zmq_errno()));
-        zmq_close(dealer);
-        zmq_ctx_term(context);
-        return 1;
-    }
-
-    if (!zmqSendFrame(dealer, "LOGIN " + nickname, 0))
-    {
-        std::fprintf(stderr, "Не удалось отправить LOGIN: %s\n", zmq_strerror(zmq_errno()));
-        zmq_close(dealer);
-        zmq_ctx_term(context);
-        return 1;
-    }
-
-    std::cout << "Подключено к " << endpoint << "\n";
-    printHelp();
-
-    bool running = true;
-
-    // Если вместе с никнеймом уже пришли следующие строки (например, при вставке из буфера),
-    // обработаем их сразу.
-    size_t pendingPos = 0;
-    while (running && (pendingPos = inputBuffer.find('\n')) != std::string::npos)
-    {
-        std::string line = inputBuffer.substr(0, pendingPos);
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        inputBuffer.erase(0, pendingPos + 1);
-        if (!handleUserLine(dealer, line))
-            running = false;
-    }
-
-    while (running && !gStop)
-    {
-        zmq_pollitem_t items[2] = {
-            {nullptr, STDIN_FILENO, ZMQ_POLLIN, 0},
-            {dealer, 0, ZMQ_POLLIN, 0},
-        };
-
-        int rc = zmq_poll(items, 2, 100);
-        if (rc == -1)
-        {
-            if (zmq_errno() == EINTR)
-                continue;
-            std::fprintf(stderr, "zmq_poll: %s\n", zmq_strerror(zmq_errno()));
-            break;
-        }
-
-        // 1. Входящие сообщения от сервера
-        if (items[1].revents & ZMQ_POLLIN)
-        {
-            std::string msg;
-            bool hasMore = false;
-            while (zmqRecvFrame(dealer, msg, ZMQ_DONTWAIT, hasMore))
-            {
-                printServerMessage(msg);
-            }
-        }
-
-        // 2. Ввод пользователя с клавиатуры
-        if (items[0].revents & (ZMQ_POLLIN | ZMQ_POLLERR))
-        {
-            char buf[1024];
+            char buf[256];
             ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
             if (n == -1)
             {
@@ -281,32 +173,146 @@ int main(int argc, char *argv[])
                 break;
             }
             if (n == 0)
+                break;
+            inputBuffer.append(buf, static_cast<size_t>(n));
+            size_t pos = inputBuffer.find('\n');
+            if (pos != std::string::npos)
             {
-                // EOF (Ctrl+D)
-                if (!inputBuffer.empty())
-                    handleUserLine(dealer, inputBuffer);
-                zmqSendFrame(dealer, "QUIT", 0);
+                std::string firstLine = inputBuffer.substr(0, pos);
+                inputBuffer.erase(0, pos + 1);
+                std::istringstream iss(firstLine);
+                if (!(iss >> nickname))
+                    nickname = "Player";
+                break;
+            }
+        }
+
+        ZmqGuard zmq;
+        zmq.context = zmq_ctx_new();
+        if (zmq.context == nullptr)
+        {
+            std::fprintf(stderr, "zmq_ctx_new: %s\n", zmq_strerror(zmq_errno()));
+            return 1;
+        }
+
+        zmq.socket = zmq_socket(zmq.context, ZMQ_DEALER);
+        if (zmq.socket == nullptr)
+        {
+            std::fprintf(stderr, "zmq_socket: %s\n", zmq_strerror(zmq_errno()));
+            return 1;
+        }
+
+        int linger = 0;
+        if (zmq_setsockopt(zmq.socket, ZMQ_LINGER, &linger, sizeof(linger)) != 0)
+        {
+            std::fprintf(stderr, "zmq_setsockopt(ZMQ_LINGER): %s\n", zmq_strerror(zmq_errno()));
+            return 1;
+        }
+
+        if (zmq_connect(zmq.socket, endpoint.c_str()) != 0)
+        {
+            std::fprintf(stderr, "zmq_connect(%s): %s\n", endpoint.c_str(), zmq_strerror(zmq_errno()));
+            return 1;
+        }
+
+        if (!zmqSendFrame(zmq.socket, "LOGIN " + nickname, 0))
+        {
+            std::fprintf(stderr, "Не удалось отправить LOGIN: %s\n", zmq_strerror(zmq_errno()));
+            return 1;
+        }
+
+        std::cout << "Подключено к " << endpoint << "\n";
+        printHelp();
+
+        bool running = true;
+
+        // Если вместе с никнеймом уже пришли следующие строки (например, при вставке из буфера),
+        // обработаем их сразу.
+        size_t pendingPos = 0;
+        while (running && (pendingPos = inputBuffer.find('\n')) != std::string::npos)
+        {
+            std::string line = inputBuffer.substr(0, pendingPos);
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            inputBuffer.erase(0, pendingPos + 1);
+            if (!handleUserLine(zmq.socket, line))
+                running = false;
+        }
+
+        while (running && !gStop)
+        {
+            zmq_pollitem_t items[2] = {
+                {nullptr, STDIN_FILENO, ZMQ_POLLIN, 0},
+                {zmq.socket, 0, ZMQ_POLLIN, 0},
+            };
+
+            int rc = zmq_poll(items, 2, 100);
+            if (rc == -1)
+            {
+                if (zmq_errno() == EINTR)
+                    continue;
+                std::fprintf(stderr, "zmq_poll: %s\n", zmq_strerror(zmq_errno()));
                 break;
             }
 
-            inputBuffer.append(buf, static_cast<size_t>(n));
-            size_t pos = 0;
-            while ((pos = inputBuffer.find('\n')) != std::string::npos)
+            // 1. Входящие сообщения от сервера
+            if (items[1].revents & ZMQ_POLLIN)
             {
-                std::string line = inputBuffer.substr(0, pos);
-                if (!line.empty() && line.back() == '\r')
-                    line.pop_back();
-                inputBuffer.erase(0, pos + 1);
-                if (!handleUserLine(dealer, line))
+                std::string msg;
+                bool hasMore = false;
+                while (zmqRecvFrame(zmq.socket, msg, ZMQ_DONTWAIT, hasMore))
                 {
-                    running = false;
+                    printServerMessage(msg);
+                }
+            }
+
+            // 2. Ввод пользователя с клавиатуры
+            if (items[0].revents & (ZMQ_POLLIN | ZMQ_POLLERR))
+            {
+                char buf[1024];
+                ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+                if (n == -1)
+                {
+                    if (errno == EINTR)
+                        continue;
                     break;
+                }
+                if (n == 0)
+                {
+                    // EOF (Ctrl+D)
+                    if (!inputBuffer.empty())
+                        handleUserLine(zmq.socket, inputBuffer);
+                    zmqSendFrame(zmq.socket, "QUIT", 0);
+                    break;
+                }
+
+                inputBuffer.append(buf, static_cast<size_t>(n));
+                size_t pos = 0;
+                while ((pos = inputBuffer.find('\n')) != std::string::npos)
+                {
+                    std::string line = inputBuffer.substr(0, pos);
+                    if (!line.empty() && line.back() == '\r')
+                        line.pop_back();
+                    inputBuffer.erase(0, pos + 1);
+                    if (!handleUserLine(zmq.socket, line))
+                    {
+                        running = false;
+                        break;
+                    }
                 }
             }
         }
-    }
 
-    zmq_close(dealer);
-    zmq_ctx_term(context);
-    return 0;
+        return 0;
+    }
+    catch (const std::exception &e)
+    {
+        std::fprintf(stderr, "Критическая ошибка клиента: %s\n", e.what());
+        return 1;
+    }
+    catch (...)
+    {
+        std::fprintf(stderr, "Неизвестная критическая ошибка клиента\n");
+        return 1;
+    }
 }

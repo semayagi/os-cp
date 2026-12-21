@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <random>
@@ -440,91 +441,98 @@ private:
 
 int main(int argc, char *argv[])
 {
-    std::cout << std::unitbuf; // сбрасывать буфер сразу, даже при перенаправлении вывода
-    const std::string endpoint = (argc >= 2) ? argv[1] : kDefaultServerBind;
-
-    std::signal(SIGINT, handleSignal);
-    std::signal(SIGTERM, handleSignal);
-
-    void *context = zmq_ctx_new();
-    if (context == nullptr)
+    try
     {
-        std::fprintf(stderr, "zmq_ctx_new: %s\n", zmq_strerror(zmq_errno()));
-        return 1;
-    }
+        std::cout << std::unitbuf; // сбрасывать буфер сразу, даже при перенаправлении вывода
+        const std::string endpoint = (argc >= 2) ? argv[1] : kDefaultServerBind;
 
-    void *router = zmq_socket(context, ZMQ_ROUTER);
-    if (router == nullptr)
-    {
-        std::fprintf(stderr, "zmq_socket: %s\n", zmq_strerror(zmq_errno()));
-        zmq_ctx_term(context);
-        return 1;
-    }
+        std::signal(SIGINT, handleSignal);
+        std::signal(SIGTERM, handleSignal);
 
-    int linger = 0;
-    if (zmq_setsockopt(router, ZMQ_LINGER, &linger, sizeof(linger)) != 0)
-    {
-        std::fprintf(stderr, "zmq_setsockopt(ZMQ_LINGER): %s\n", zmq_strerror(zmq_errno()));
-        zmq_close(router);
-        zmq_ctx_term(context);
-        return 1;
-    }
-
-    if (zmq_bind(router, endpoint.c_str()) != 0)
-    {
-        std::fprintf(stderr, "zmq_bind(%s): %s\n", endpoint.c_str(), zmq_strerror(zmq_errno()));
-        zmq_close(router);
-        zmq_ctx_term(context);
-        return 1;
-    }
-
-    std::cout << "Сервер «Быки и коровы» запущен на " << endpoint
-              << " (Ctrl+C для остановки)\n";
-
-    GameServer server(router);
-    zmq_pollitem_t items[] = {{router, 0, ZMQ_POLLIN, 0}};
-
-    while (!gStop)
-    {
-        int rc = zmq_poll(items, 1, 100);
-        if (rc == -1)
+        ZmqGuard zmq;
+        zmq.context = zmq_ctx_new();
+        if (zmq.context == nullptr)
         {
-            if (zmq_errno() == EINTR)
-                continue;
-            std::fprintf(stderr, "zmq_poll: %s\n", zmq_strerror(zmq_errno()));
-            break;
+            std::fprintf(stderr, "zmq_ctx_new: %s\n", zmq_strerror(zmq_errno()));
+            return 1;
         }
-        if (rc == 0)
-            continue;
 
-        if (items[0].revents & ZMQ_POLLIN)
+        zmq.socket = zmq_socket(zmq.context, ZMQ_ROUTER);
+        if (zmq.socket == nullptr)
         {
-            std::string clientId;
-            bool hasMore = false;
-            if (!zmqRecvFrame(router, clientId, ZMQ_DONTWAIT, hasMore))
+            std::fprintf(stderr, "zmq_socket: %s\n", zmq_strerror(zmq_errno()));
+            return 1;
+        }
+
+        int linger = 0;
+        if (zmq_setsockopt(zmq.socket, ZMQ_LINGER, &linger, sizeof(linger)) != 0)
+        {
+            std::fprintf(stderr, "zmq_setsockopt(ZMQ_LINGER): %s\n", zmq_strerror(zmq_errno()));
+            return 1;
+        }
+
+        if (zmq_bind(zmq.socket, endpoint.c_str()) != 0)
+        {
+            std::fprintf(stderr, "zmq_bind(%s): %s\n", endpoint.c_str(), zmq_strerror(zmq_errno()));
+            return 1;
+        }
+
+        std::cout << "Сервер «Быки и коровы» запущен на " << endpoint
+                  << " (Ctrl+C для остановки)\n";
+
+        GameServer server(zmq.socket);
+        zmq_pollitem_t items[] = {{zmq.socket, 0, ZMQ_POLLIN, 0}};
+
+        while (!gStop)
+        {
+            int rc = zmq_poll(items, 1, 100);
+            if (rc == -1)
+            {
+                if (zmq_errno() == EINTR)
+                    continue;
+                std::fprintf(stderr, "zmq_poll: %s\n", zmq_strerror(zmq_errno()));
+                break;
+            }
+            if (rc == 0)
                 continue;
 
-            std::string payload;
-            if (hasMore)
+            if (items[0].revents & ZMQ_POLLIN)
             {
-                bool extraMore = false;
-                if (zmqRecvFrame(router, payload, ZMQ_DONTWAIT, extraMore))
+                std::string clientId;
+                bool hasMore = false;
+                if (!zmqRecvFrame(zmq.socket, clientId, ZMQ_DONTWAIT, hasMore))
+                    continue;
+
+                std::string payload;
+                if (hasMore)
                 {
-                    // Дочитываем лишние кадры, если клиент прислал больше двух.
-                    while (extraMore)
+                    bool extraMore = false;
+                    if (zmqRecvFrame(zmq.socket, payload, ZMQ_DONTWAIT, extraMore))
                     {
-                        std::string dummy;
-                        if (!zmqRecvFrame(router, dummy, ZMQ_DONTWAIT, extraMore))
-                            break;
+                        // Дочитываем лишние кадры, если клиент прислал больше двух.
+                        while (extraMore)
+                        {
+                            std::string dummy;
+                            if (!zmqRecvFrame(zmq.socket, dummy, ZMQ_DONTWAIT, extraMore))
+                                break;
+                        }
+                        server.handleMessage(clientId, payload);
                     }
-                    server.handleMessage(clientId, payload);
                 }
             }
         }
-    }
 
-    std::cout << "\nСервер остановлен.\n";
-    zmq_close(router);
-    zmq_ctx_term(context);
-    return 0;
+        std::cout << "\nСервер остановлен.\n";
+        return 0;
+    }
+    catch (const std::exception &e)
+    {
+        std::fprintf(stderr, "Критическая ошибка сервера: %s\n", e.what());
+        return 1;
+    }
+    catch (...)
+    {
+        std::fprintf(stderr, "Неизвестная критическая ошибка сервера\n");
+        return 1;
+    }
 }

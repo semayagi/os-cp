@@ -136,3 +136,23 @@ inline bool routerSend(void *routerSocket, const std::string &clientId, const st
         return false;
     return zmqSendFrame(routerSocket, payload, ZMQ_DONTWAIT);
 }
+
+// RAII-обёртка для гарантированного освобождения сокета и контекста ZeroMQ
+// (включая ветки досрочного выхода и раскрутки стека при исключениях).
+struct ZmqGuard
+{
+    void *context = nullptr;
+    void *socket = nullptr;
+
+    ZmqGuard() = default;
+    ZmqGuard(const ZmqGuard &) = delete;
+    ZmqGuard &operator=(const ZmqGuard &) = delete;
+
+    ~ZmqGuard() noexcept
+    {
+        if (socket != nullptr)
+            zmq_close(socket);
+        if (context != nullptr)
+            zmq_ctx_term(context);
+    }
+};
